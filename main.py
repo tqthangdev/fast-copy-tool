@@ -8,7 +8,7 @@ import threading
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import QStorageInfo, QThread, QUrl, Signal
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QApplication,
@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QFileDialog,
     QMessageBox,
+    QAbstractItemView,
     QHBoxLayout,
     QVBoxLayout,
     QGridLayout,
@@ -428,21 +429,54 @@ class CopyTool:
         )
 
     def build_command(self, src, dst, move):
-        if IS_WINDOWS:
-            command = [
-                "robocopy",
-                src,
-                dst,
-                "/E",
-                "/MT:8",
-                "/R:2",
-                "/W:1",
-                "/BYTES",
-                "/ETA",
-            ]
+        """
+        Build the native copy command.
 
-            if move:
-                command.append("/MOVE")
+        The source is always copied as a whole: a file lands in the
+        destination as <dst>/<file name>, and a folder lands there as
+        <dst>/<folder name> — the folder itself, not just its contents.
+        """
+
+        src = os.path.normpath(src)
+        dst = os.path.normpath(dst)
+
+        if IS_WINDOWS:
+            if os.path.isdir(src):
+                command = [
+                    "robocopy",
+                    src,
+                    os.path.join(dst, os.path.basename(src)),
+                    "/E",
+                ]
+
+                # /MOVE also removes the emptied source folder.
+                if move:
+                    command.append("/MOVE")
+
+            else:
+                # robocopy mirrors a directory, so a single file is
+                # selected with its containing directory plus a name
+                # filter. /MOV (unlike /MOVE) only deletes the file and
+                # never the source folder.
+                command = [
+                    "robocopy",
+                    os.path.dirname(src),
+                    dst,
+                    os.path.basename(src),
+                ]
+
+                if move:
+                    command.append("/MOV")
+
+            command.extend(
+                [
+                    "/MT:8",
+                    "/R:2",
+                    "/W:1",
+                    "/BYTES",
+                    "/ETA",
+                ]
+            )
 
             return command
 
@@ -460,9 +494,12 @@ class CopyTool:
         if move:
             command.append("--remove-source-files")
 
+        # No trailing slash on the source: rsync then recreates the
+        # folder or file itself inside the destination instead of
+        # copying only the folder's contents.
         command.extend(
             [
-                src.rstrip("/") + "/",
+                src,
                 dst,
             ]
         )
@@ -480,10 +517,10 @@ class CopyWorker(QThread):
     finished_ok = Signal(bool)
     error = Signal(str)
 
-    def __init__(self, src, dst, move):
+    def __init__(self, sources, dst, move):
         super().__init__()
 
-        self.src = src
+        self.sources = list(sources)
         self.dst = dst
         self.move = move
 
@@ -501,6 +538,12 @@ class CopyWorker(QThread):
         self.status = "Preparing"
 
         self.last_progress = 0
+
+        # Bytes finished by the sources copied before the current one.
+        # Every source is copied by its own process, whose I/O counters
+        # restart at zero, so progress is this plus what the current
+        # process has written.
+        self.completed_bytes = 0
 
         self.transfer_started_at = 0
         self.last_speed_time = 0
@@ -528,23 +571,23 @@ class CopyWorker(QThread):
 
         try:
             if not self.tool.is_installed():
-                self.status = "Error"
-                self.elapsed_seconds = time.monotonic() - started_at
-
-                self.error.emit(
+                self._fail(
                     f"'{self.tool.name}' is not installed. "
                     "Open [About] to install it."
                 )
 
                 return
 
-            # Scan source once before starting the transfer.
+            # Scan every source once before starting the transfer.
             self.file_update.emit("Scanning source...")
 
-            self.total_size = get_dir_size(self.src)
-            self.total_files = self._count_files(self.src)
+            entries = self._scan_sources()
+
+            self.total_size = sum(entry[1] for entry in entries)
+            self.total_files = sum(entry[2] for entry in entries)
 
             self.transferred_size = 0
+            self.completed_bytes = 0
 
             self.last_progress = 0
 
@@ -552,63 +595,22 @@ class CopyWorker(QThread):
 
             self._update_stats(force=True)
 
-            command = self.tool.build_command(
-                self.src,
-                self.dst,
-                self.move,
-            )
+            for src, size, _count in entries:
+                if self.cancelled:
+                    break
 
-            popen_kwargs = {
-                "stdout": subprocess.PIPE,
-                "stderr": subprocess.STDOUT,
-                "text": True,
-                "bufsize": 1,
-                "universal_newlines": True,
-            }
+                if not self._run_source(src):
+                    if not self.cancelled:
+                        # The error has already been reported.
+                        return
 
-            if IS_WINDOWS:
-                popen_kwargs["creationflags"] = (
-                    subprocess.CREATE_NO_WINDOW
-                )
+                    break
 
-            self.proc = subprocess.Popen(
-                command,
-                **popen_kwargs,
-            )
-
-            self._start_io_poller()
-
-            if IS_LINUX:
-                self._run_rsync()
-            else:
-                self._run_robocopy()
-
-            if self.proc.poll() is None:
-                # The line-reading loop above has exited (pipe closed) but
-                # the process itself may still be finishing up on disk
-                # (e.g. flushing writes to a slower external drive). Let
-                # the user know we're still working instead of leaving the
-                # UI looking frozen at "99%". The I/O poller keeps running
-                # through this, so the progress bar keeps moving too as
-                # long as bytes are still being written.
-                self.file_update.emit(
-                    "Finishing up — waiting for the copy process to complete..."
-                )
-
-                self.proc.wait()
-
-            self._stop_io_poller()
-
-            # ----------------------------------------------------------- #
-            # Process has actually terminated here.
-            # Do NOT consider 100% complete before this point.
-            # ----------------------------------------------------------- #
+                self.completed_bytes += size
 
             if self.cancelled:
                 self.status = "Cancelled"
-                self.elapsed_seconds = (
-                    time.monotonic() - started_at
-                )
+                self.elapsed_seconds = time.monotonic() - started_at
 
                 self._update_stats(
                     speed=0,
@@ -618,65 +620,13 @@ class CopyWorker(QThread):
                 self.finished_ok.emit(True)
                 return
 
-            returncode = self.proc.returncode
-
-            if IS_WINDOWS:
-                # Robocopy exit codes 0-7 indicate success or
-                # success with differences.
-                if returncode >= 8:
-                    self.status = "Error"
-
-                    self.elapsed_seconds = (
-                        time.monotonic() - started_at
-                    )
-
-                    self._update_stats(
-                        speed=0,
-                        force=True,
-                    )
-
-                    self.error.emit(
-                        f"Robocopy exited with error code "
-                        f"{returncode}."
-                    )
-
-                    return
-
-            else:
-                if returncode != 0:
-                    self.status = "Error"
-
-                    self.elapsed_seconds = (
-                        time.monotonic() - started_at
-                    )
-
-                    self._update_stats(
-                        speed=0,
-                        force=True,
-                    )
-
-                    self.error.emit(
-                        f"rsync exited with error code "
-                        f"{returncode}."
-                    )
-
-                    return
-
-            # Linux move cleanup happens only after rsync succeeds.
-            if self.move and IS_LINUX:
-                self.file_update.emit("Cleaning up empty source folders...")
-
-                self._cleanup_empty_source_dirs()
-
             # ----------------------------------------------------------- #
             # ONLY NOW is the operation actually complete.
             # ----------------------------------------------------------- #
 
             self.transferred_size = self.total_size
 
-            self.elapsed_seconds = (
-                time.monotonic() - started_at
-            )
+            self.elapsed_seconds = time.monotonic() - started_at
 
             self.status = "Success"
 
@@ -706,6 +656,109 @@ class CopyWorker(QThread):
             )
 
             self.error.emit(str(e))
+
+    def _run_source(self, src):
+        """
+        Copy one source into the destination.
+
+        Returns True on success. Returns False when the operation failed
+        (the error has already been reported) or was cancelled.
+        """
+
+        command = self.tool.build_command(
+            src,
+            self.dst,
+            self.move,
+        )
+
+        popen_kwargs = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "text": True,
+            "bufsize": 1,
+            "universal_newlines": True,
+        }
+
+        if IS_WINDOWS:
+            popen_kwargs["creationflags"] = (
+                subprocess.CREATE_NO_WINDOW
+            )
+
+        self.proc = subprocess.Popen(
+            command,
+            **popen_kwargs,
+        )
+
+        self._start_io_poller()
+
+        if IS_LINUX:
+            self._run_rsync()
+        else:
+            self._run_robocopy()
+
+        if self.proc.poll() is None:
+            # The line-reading loop above has exited (pipe closed) but
+            # the process itself may still be finishing up on disk
+            # (e.g. flushing writes to a slower external drive). Let
+            # the user know we're still working instead of leaving the
+            # UI looking frozen at "99%". The I/O poller keeps running
+            # through this, so the progress bar keeps moving too as
+            # long as bytes are still being written.
+            self.file_update.emit(
+                "Finishing up — waiting for the copy process to complete..."
+            )
+
+            self.proc.wait()
+
+        self._stop_io_poller()
+
+        # --------------------------------------------------------------- #
+        # This source's process has actually terminated here.
+        # --------------------------------------------------------------- #
+
+        if self.cancelled:
+            return False
+
+        returncode = self.proc.returncode
+
+        if IS_WINDOWS:
+            # Robocopy exit codes 0-7 indicate success or
+            # success with differences.
+            if returncode >= 8:
+                self._fail(
+                    f"Robocopy exited with error code {returncode}."
+                )
+
+                return False
+
+        elif returncode != 0:
+            self._fail(
+                f"rsync exited with error code {returncode}."
+            )
+
+            return False
+
+        # Linux move cleanup happens only after rsync succeeds.
+        if self.move and IS_LINUX:
+            self.file_update.emit("Cleaning up empty source folders...")
+
+            self._cleanup_empty_source_dirs(src)
+
+        return True
+
+    def _fail(self, message):
+        self.status = "Error"
+
+        self.elapsed_seconds = (
+            time.monotonic() - self.transfer_started_at
+        )
+
+        self._update_stats(
+            speed=0,
+            force=True,
+        )
+
+        self.error.emit(message)
 
     def _update_stats(self, speed=None, force=False):
         """
@@ -877,7 +930,7 @@ class CopyWorker(QThread):
 
         written = max(0, written_total - self.write_bytes_baseline)
 
-        self._update_progress_from_bytes(written)
+        self._update_progress_from_bytes(self.completed_bytes + written)
 
     # ---- Output readers (filenames only — see poller above for progress) #
     def _run_rsync(self):
@@ -961,6 +1014,31 @@ class CopyWorker(QThread):
             if "\\" in line:
                 self.file_update.emit(display_line[:160])
 
+    def _scan_sources(self):
+        """
+        Return [(path, size, file_count), ...] for every source, which
+        may be a single file or a folder.
+        """
+        entries = []
+
+        for src in self.sources:
+            if os.path.isdir(src):
+                entries.append(
+                    (src, get_dir_size(src), self._count_files(src))
+                )
+
+                continue
+
+            try:
+                size = os.path.getsize(src)
+
+            except OSError:
+                size = 0
+
+            entries.append((src, size, 1))
+
+        return entries
+
     def _count_files(self, path):
         """Count source files once during the pre-scan."""
         count = 0
@@ -974,11 +1052,11 @@ class CopyWorker(QThread):
 
         return count
 
-    def _cleanup_empty_source_dirs(self):
+    def _cleanup_empty_source_dirs(self, src):
         """Remove empty source directories after a Linux move."""
         try:
             for root, dirs, _files in os.walk(
-                self.src,
+                src,
                 topdown=False,
             ):
                 for directory in dirs:
@@ -993,7 +1071,7 @@ class CopyWorker(QThread):
                         pass
 
             try:
-                os.rmdir(self.src)
+                os.rmdir(src)
             except OSError:
                 pass
 
@@ -1193,6 +1271,90 @@ QDialog {
 
 
 # --------------------------------------------------------------------------- #
+# Source dialog
+# --------------------------------------------------------------------------- #
+# Where Linux desktops mount drives that are not part of the system
+# installation (internal data disks and removable media alike).
+EXTRA_VOLUME_PREFIXES = (
+    "/media/",
+    "/mnt/",
+    "/run/media/",
+)
+
+
+def get_volume_urls():
+    """
+    Return the urls of the mounted volumes that should be listed in the
+    file dialog sidebar.
+
+    The native file dialog lists every drive on its own, but the Qt one
+    only offers the home directory and, on Linux, the filesystem root —
+    a drive mounted elsewhere never shows up. Windows and macOS expose
+    every volume as a drive root, so all of them are listed there;
+    Linux volumes are limited to the usual mount locations to keep
+    system mounts such as /var/cache out of the sidebar.
+    """
+    urls = []
+
+    for volume in QStorageInfo.mountedVolumes():
+        if not volume.isReady():
+            continue
+
+        root = volume.rootPath()
+
+        if IS_LINUX and root != os.sep:
+            if not root.startswith(EXTRA_VOLUME_PREFIXES):
+                continue
+
+        urls.append(QUrl.fromLocalFile(root))
+
+    return urls
+
+
+class SourceDialog(QFileDialog):
+    """
+    File dialog that returns either several files or a single folder.
+
+    Qt can be told to return files (ExistingFiles) or a folder
+    (Directory), but it validates the selection against that choice and
+    refuses the other one: files cannot be accepted while in Directory
+    mode, and a folder is rejected while in a file mode. AnyFile mode
+    displays both and keeps its accept button enabled for either, so
+    accept() is overridden here to let a selected folder through as
+    well. The caller validates the returned paths.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent, "Select Source Files or Folder")
+
+        self.setFileMode(QFileDialog.AnyFile)
+
+        # The native dialogs either hide files (directory picker) or do
+        # not allow a folder to be chosen (file picker), so the Qt
+        # dialog is used on every platform.
+        self.setOption(QFileDialog.DontUseNativeDialog, True)
+
+        # Selecting several files at once.
+        for view in self.findChildren(QAbstractItemView):
+            view.setSelectionMode(QAbstractItemView.ExtendedSelection)
+
+        # Qt's own sidebar knows nothing about other drives.
+        sidebar = self.sidebarUrls()
+
+        for url in get_volume_urls():
+            if url not in sidebar:
+                sidebar.append(url)
+
+        self.setSidebarUrls(sidebar)
+
+    def accept(self):
+        # QFileDialog.accept() refuses a folder, so hand the decision to
+        # the base dialog class and let the caller validate the result.
+        if self.selectedFiles():
+            QDialog.accept(self)
+
+
+# --------------------------------------------------------------------------- #
 # Main window
 # --------------------------------------------------------------------------- #
 class MainWindow(QWidget):
@@ -1210,6 +1372,7 @@ class MainWindow(QWidget):
 
         self.worker = None
         self.current_operation = None
+        self.source_paths = []
 
         self._build_ui()
 
@@ -1237,7 +1400,11 @@ class MainWindow(QWidget):
 
         self.src_edit = QLineEdit()
 
-        self.src_edit.setPlaceholderText("Source directory path...")
+        self.src_edit.setPlaceholderText("Source files or folder path...")
+
+        # The line edit shows a summary while several paths are selected,
+        # so editing it by hand replaces the selection.
+        self.src_edit.textEdited.connect(self._on_src_edited)
 
         grid.addWidget(
             btn_src,
@@ -1366,15 +1533,35 @@ class MainWindow(QWidget):
 
         root.addLayout(bottom)
 
-    # ---- Directory selection -------------------------------------------- #
+    # ---- Source / destination selection ---------------------------------- #
     def choose_src(self):
-        directory = QFileDialog.getExistingDirectory(
-            self,
-            "Select Source Directory",
-        )
+        dialog = SourceDialog(self)
 
-        if directory:
-            self.src_edit.setText(directory)
+        if dialog.exec() != QFileDialog.Accepted:
+            return
+
+        paths = [path for path in dialog.selectedFiles() if path]
+
+        if not paths:
+            return
+
+        self.source_paths = paths
+
+        if len(paths) == 1:
+            self.src_edit.setText(paths[0])
+            self.src_edit.setToolTip("")
+
+        else:
+            self.src_edit.setText(
+                f"{os.path.basename(paths[0])} (+{len(paths) - 1} more)"
+            )
+
+            self.src_edit.setToolTip("\n".join(paths))
+
+    def _on_src_edited(self, _text):
+        self.source_paths = []
+
+        self.src_edit.setToolTip("")
 
     def choose_dst(self):
         directory = QFileDialog.getExistingDirectory(
@@ -1387,35 +1574,61 @@ class MainWindow(QWidget):
 
     # ---- Copy / Move ----------------------------------------------------- #
     def start(self, move):
-        src = self.src_edit.text().strip()
         dst = self.dst_edit.text().strip()
 
-        if not src or not dst:
+        sources = self.source_paths or [self.src_edit.text().strip()]
+
+        sources = [path for path in sources if path]
+
+        if not sources or not dst:
             QMessageBox.warning(
                 self,
                 "Missing Information",
-                "Please select a source and destination directory.",
+                "Please select a source and a destination.",
             )
 
             return
 
-        if not os.path.isdir(src):
+        for src in sources:
+            if not os.path.exists(src):
+                QMessageBox.critical(
+                    self,
+                    "Error",
+                    f"'{src}' does not exist.",
+                )
+
+                return
+
+        if os.path.exists(dst) and not os.path.isdir(dst):
             QMessageBox.critical(
                 self,
                 "Error",
-                "The source directory does not exist.",
+                "The destination must be a directory.",
             )
 
             return
 
-        if os.path.abspath(src) == os.path.abspath(dst):
-            QMessageBox.critical(
-                self,
-                "Error",
-                "The source and destination directories cannot be the same.",
+        # Every source is copied as a whole into the destination, so a
+        # destination that is a source itself or its parent directory
+        # would end up writing the source onto itself.
+        for src in sources:
+            target = os.path.join(
+                os.path.abspath(dst),
+                os.path.basename(os.path.normpath(src)),
             )
 
-            return
+            if os.path.abspath(src) in (
+                os.path.abspath(dst),
+                target,
+            ):
+                QMessageBox.critical(
+                    self,
+                    "Error",
+                    "The destination cannot be a source itself "
+                    "or its parent directory.",
+                )
+
+                return
 
         os.makedirs(
             dst,
@@ -1453,7 +1666,7 @@ class MainWindow(QWidget):
         self.btn_cancel.setEnabled(True)
 
         self.worker = CopyWorker(
-            src,
+            sources,
             dst,
             move,
         )
