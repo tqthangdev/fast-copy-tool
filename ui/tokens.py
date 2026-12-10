@@ -1,0 +1,86 @@
+"""Semantic design tokens for Fast Copy Tool."""
+
+DARK_THEME = {
+    "bg": "#11151b",
+    "surface": "#191f28",
+    "elevated": "#222b37",
+    "input": "#141b24",
+    "control": "#202936",
+    "primary": "#3978d4",
+    "primary_hover": "#326bc0",
+    "primary_pressed": "#28599f",
+    "primary_disabled_bg": "#26374e",
+    "primary_disabled_fg": "#8096b4",
+    "danger": "#bd4545",
+    "danger_hover": "#a83b3b",
+    "danger_pressed": "#8f3232",
+    "danger_disabled_bg": "#402a2e",
+    "danger_disabled_fg": "#a9898d",
+    "text_primary": "#e8edf4",
+    "text_secondary": "#a3afbf",
+    "text_muted": "#718096",
+    "border": "#303b49",
+    "border_focus": "#6da5f5",
+    "hover": "#2b3746",
+    "pressed": "#18212c",
+    "disabled_bg": "#1b222c",
+    "disabled_fg": "#667386",
+    "success": "#278765",
+    "warning": "#b78332",
+    "error": "#c34d4d",
+}
+
+LIGHT_THEME = {
+    "bg": "#f3f5f8",
+    "surface": "#ffffff",
+    "elevated": "#edf1f6",
+    "input": "#ffffff",
+    "control": "#f7f9fc",
+    "primary": "#2868bd",
+    "primary_hover": "#225aa5",
+    "primary_pressed": "#1d4b8a",
+    "primary_disabled_bg": "#dce7f5",
+    "primary_disabled_fg": "#8aa5c9",
+    "danger": "#c43f3f",
+    "danger_hover": "#ad3535",
+    "danger_pressed": "#922c2c",
+    "danger_disabled_bg": "#f4dddd",
+    "danger_disabled_fg": "#c89a9a",
+    "text_primary": "#202a38",
+    "text_secondary": "#596779",
+    "text_muted": "#8491a2",
+    "border": "#d6dde7",
+    "border_focus": "#3978d4",
+    "hover": "#e8edf4",
+    "pressed": "#dce3ed",
+    "disabled_bg": "#eef1f5",
+    "disabled_fg": "#9aa5b3",
+    "success": "#23815e",
+    "warning": "#a66d1c",
+    "error": "#bd3e3e",
+}
+
+SPACING = {
+    "xs": 4,
+    "sm": 8,
+    "md": 12,
+    "lg": 16,
+    "xl": 24,
+    "xxl": 32,
+}
+
+TYPOGRAPHY = {
+    "font_family": '"Inter", "Segoe UI", "Noto Sans", sans-serif',
+    "mono_family": '"JetBrains Mono", "Cascadia Code", "Consolas", monospace',
+    "size_xs": 11,
+    "size_sm": 12,
+    "size_base": 13,
+    "size_md": 14,
+    "size_lg": 16,
+    "size_xl": 20,
+}
+
+THEMES = {
+    "dark": DARK_THEME,
+    "light": LIGHT_THEME,
+}
